@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      html, body { margin: 0; padding: 0; height: 100%; }
+      body { color: #f0f0f0; font-size: 12px; background: transparent; }
+
+      /* Whole panel scrolls; scrollbar always visible on the right. */
+      #scroller { height: 100vh; overflow-y: scroll; padding: 6px 10px 16px 8px; box-sizing: border-box; }
+
+      .section { border: 1px solid #4a4a4a; border-radius: 4px; margin-bottom: 8px; }
+      .section-header {
+        display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer;
+        background: #3a3a3a; color: #ffffff; font-weight: bold; font-size: 12px; border-radius: 4px;
+      }
+      .section-header .chev { width: 12px; color: #ffffff; }
+      .section-header .hint { margin-left: auto; font-weight: normal; color: #c8c8c8; font-size: 11px; }
+      .section-body { padding: 4px 8px 8px; }
+      .section.collapsed .section-body { display: none; }
+
+      .lbl { display: block; margin: 8px 0 2px; color: #e6e6e6; font-size: 11px; }
+      .note { color: #c8c8c8; font-size: 11px; margin-top: 2px; }
+      sp-textfield, sp-picker { width: 100%; }
+      .row { display: flex; gap: 6px; align-items: center; margin-top: 8px; }
+      .row > * { flex: 1; }
+      sp-checkbox { color: #f0f0f0; }
+
+      #jobInfo { color: #e6e6e6; margin-top: 8px; font-size: 11px; }
+      #log {
+        height: 220px; overflow-y: scroll; font-family: Menlo, monospace; font-size: 11px; line-height: 15px;
+        color: #ffffff; background: #1a1a1a; border: 1px solid #555; padding: 6px; white-space: pre-wrap;
+        user-select: text; -webkit-user-select: text; cursor: text;
+      }
+      #log div { user-select: text; -webkit-user-select: text; }
+      #logCopy { display: none; width: 100%; height: 160px; margin-top: 6px; font-family: Menlo, monospace; font-size: 11px; color: #ffffff; background: #101010; border: 1px solid #777; box-sizing: border-box; }
+      .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+      .chip { padding: 2px 7px; border-radius: 10px; font-size: 11px; cursor: pointer; border: 1px solid #777; color: #ffffff; background: #2f4f6f; }
+      .chip.warn { background: #6b5320; border-color: #c9a24a; }
+      .chip.err { background: #6b2525; border-color: #e07070; }
+      .chip.open { outline: 1px solid #ffffff; }
+      .alts { display: none; margin-top: 4px; padding: 4px; background: #1f1f1f; border: 1px solid #555; max-height: 140px; overflow-y: scroll; }
+      .alts .alt { padding: 2px 4px; cursor: pointer; color: #e6e6e6; font-size: 11px; }
+      .alts .alt:hover { background: #3a3a3a; }
+      .alts .alt-title { color: #c8c8c8; font-size: 10px; margin-bottom: 2px; }
+      .subform { display: none; margin-top: 8px; padding: 6px 8px; border: 1px solid #5a7fa6; border-radius: 4px; background: #262c33; }
+      .subform-title { font-weight: bold; color: #ffffff; margin-bottom: 2px; }
+      #copyLog, #clearLog { cursor: pointer; text-decoration: underline; }
+      #log .err { color: #ff8080; }
+      #log .ok { color: #8ef0a0; }
+      #log .api { color: #9cc8ff; }
+      #log .step { color: #ffe08a; }
+    </style>
+  </head>
+  <body>
+    <div id="scroller">
+      <!-- Settings -->
+      <div class="section" data-key="settings">
+        <div class="section-header"><span class="chev">▾</span>Settings<span class="hint" id="settingsHint"></span></div>
+        <div class="section-body">
+          <span class="lbl">Phrase API token (paste here)</span>
+          <sp-textfield id="token" type="password" placeholder="Paste your Phrase Platform API token"></sp-textfield>
+          <span class="lbl">Region</span>
+          <sp-picker id="region">
+            <sp-menu slot="options">
+              <sp-menu-item value="us" selected>US (api.studio.us.phrase.com)</sp-menu-item>
+              <sp-menu-item value="eu">EU (api.studio.eu.phrase.com)</sp-menu-item>
+            </sp-menu>
+          </sp-picker>
+          <span class="lbl">Export preset file (.epr) — leave as is unless you need another format</span>
+          <sp-textfield id="preset" placeholder="Path to an .epr preset"></sp-textfield>
+          <div class="row">
+            <sp-button id="saveSettings" variant="secondary">Save settings</sp-button>
+            <sp-button id="testConn" variant="secondary">Test API connection</sp-button>
+          </div>
+          <div class="row"><sp-checkbox id="verboseApi" checked>Log every API call &amp; response</sp-checkbox></div>
+        </div>
+      </div>
+
+      <!-- Source -->
+      <div class="section" data-key="source">
+        <div class="section-header"><span class="chev">▾</span>1 · Source</div>
+        <div class="section-body">
+          <sp-picker id="sourceMode">
+            <sp-menu slot="options">
+              <sp-menu-item value="sequence" selected>Render active sequence (aligned to timeline)</sp-menu-item>
+              <sp-menu-item value="clip">Selected timeline clip's media file</sp-menu-item>
+            </sp-menu>
+          </sp-picker>
+          <span class="lbl">Source language (name or code, e.g. "English US" or en-us)</span>
+          <sp-textfield id="sourceLang" value="en-us"></sp-textfield>
+          <div class="chips" id="sourceChips"></div>
+          <div class="alts" id="sourceAlts"></div>
+          <span class="lbl">Phrase Studio project (the video is added to it as a new recording)</span>
+          <div class="row" style="margin-top:2px">
+            <sp-picker id="phraseProject" style="flex: 4">
+              <sp-menu slot="options" id="phraseProjectMenu">
+                <sp-menu-item value="" selected>— click Refresh to load your projects —</sp-menu-item>
+              </sp-menu>
+            </sp-picker>
+            <sp-button id="refreshProjects" variant="secondary" style="flex: 1">Refresh</sp-button>
+            <sp-button id="newProjectBtn" variant="secondary" style="flex: 1">＋ New</sp-button>
+          </div>
+          <div id="newProjectForm" class="subform">
+            <div class="subform-title">New Phrase project (copied from a template project)</div>
+            <span class="lbl">Project name</span>
+            <sp-textfield id="npName" placeholder="e.g. Casablanca — German/Spanish dub"></sp-textfield>
+            <span class="lbl">Template project to copy settings from</span>
+            <sp-picker id="npTemplate">
+              <sp-menu slot="options" id="npTemplateMenu">
+                <sp-menu-item value="" selected>— load projects first (Refresh) —</sp-menu-item>
+              </sp-menu>
+            </sp-picker>
+            <span class="lbl">Translation model</span>
+            <sp-picker id="npModel">
+              <sp-menu slot="options">
+                <sp-menu-item value="" selected>Same as template</sp-menu-item>
+                <sp-menu-item value="aita">AI Translation Agent (best quality)</sp-menu-item>
+                <sp-menu-item value="plai">Phrase Language AI</sp-menu-item>
+                <sp-menu-item value="gpt-5-mini">GPT-5 mini</sp-menu-item>
+                <sp-menu-item value="gpt-4o-mini">GPT-4o mini</sp-menu-item>
+              </sp-menu>
+            </sp-picker>
+            <span class="lbl">Voice engine for dubbing</span>
+            <sp-picker id="npTts">
+              <sp-menu slot="options" id="npTtsMenu">
+                <sp-menu-item value="" selected>Same as template</sp-menu-item>
+              </sp-menu>
+            </sp-picker>
+            <div class="row"><sp-checkbox id="npStrip" checked>Remove the template's recordings from the copy</sp-checkbox></div>
+            <div class="row"><sp-checkbox id="npPublic">Visible to everyone in my organization</sp-checkbox></div>
+            <div class="note">Target languages are taken from section 2 and saved with this project.</div>
+            <div class="row">
+              <sp-button id="npCreate" variant="cta">Create project</sp-button>
+              <sp-button id="npCancel" variant="secondary">Cancel</sp-button>
+            </div>
+          </div>
+          <span class="lbl">Filter projects by name (optional)</span>
+          <sp-textfield id="projectSearch" placeholder="e.g. Premiere"></sp-textfield>
+          <div class="note" id="projectNote"></div>
+        </div>
+      </div>
+
+      <!-- Targets -->
+      <div class="section" data-key="targets">
+        <div class="section-header"><span class="chev">▾</span>2 · Targets</div>
+        <div class="section-body">
+          <span class="lbl">Target languages — type names or codes, comma separated (e.g. French, German, es-419, Brazilian)</span>
+          <sp-textfield id="targets" value="de-de"></sp-textfield>
+          <div class="chips" id="targetChips"></div>
+          <div class="alts" id="targetAlts"></div>
+          <div class="note" id="dubNote"></div>
+          <div class="row"><sp-checkbox id="doDub" checked>Dub (AI voice)</sp-checkbox></div>
+          <div class="row">
+            <sp-checkbox id="importSubs" checked>Import subtitles</sp-checkbox>
+            <sp-checkbox id="importAudio" checked>Import dubbed audio</sp-checkbox>
+          </div>
+          <span class="lbl">Subtitle format</span>
+          <sp-picker id="subFormat">
+            <sp-menu slot="options">
+              <sp-menu-item value="srt" selected>SRT</sp-menu-item>
+              <sp-menu-item value="vtt">WebVTT</sp-menu-item>
+            </sp-menu>
+          </sp-picker>
+          <span class="lbl">Dubbed audio</span>
+          <sp-picker id="audioType">
+            <sp-menu slot="options">
+              <sp-menu-item value="voice_me" selected>Voice + M&amp;E — voice lines and background on separate tracks</sp-menu-item>
+              <sp-menu-item value="dubbed_audio">Mixed (voice + background, one file)</sp-menu-item>
+              <sp-menu-item value="dubbed_audio_stems">Voice lines only (zip, saved to disk)</sp-menu-item>
+              <sp-menu-item value="dubbed_audio_by_speaker">One file per speaker</sp-menu-item>
+            </sp-menu>
+          </sp-picker>
+        </div>
+      </div>
+
+      <!-- Run -->
+      <div class="section" data-key="run">
+        <div class="section-header"><span class="chev">▾</span>3 · Run</div>
+        <div class="section-body">
+          <div class="row"><sp-button id="runAll" variant="cta">Send to Phrase &amp; bring back</sp-button></div>
+          <div class="row">
+            <sp-button id="sendOnly" variant="secondary">Send only</sp-button>
+            <sp-button id="fetchOnly" variant="secondary">Fetch results</sp-button>
+          </div>
+          <div id="jobInfo">No job yet.</div>
+        </div>
+      </div>
+
+      <!-- Log -->
+      <div class="section" data-key="log">
+        <div class="section-header"><span class="chev">▾</span>Log<span class="hint"><span id="copyLog">copy</span> · <span id="clearLog">clear</span></span></div>
+        <div class="section-body">
+          <div id="log"></div>
+          <textarea id="logCopy" readonly></textarea>
+        </div>
+      </div>
+    </div>
+
+    <script src="main.js"></script>
+  </body>
+</html>

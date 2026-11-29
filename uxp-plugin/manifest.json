@@ -1,0 +1,35 @@
+{
+  "manifestVersion": 5,
+  "id": "com.phrase.premiere.studio-localize",
+  "name": "Phrase Studio Localize",
+  "version": "0.1.0",
+  "main": "index.html",
+  "host": {
+    "app": "premierepro",
+    "minVersion": "25.6.0"
+  },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "phraseStudioPanel",
+      "label": { "default": "Phrase Studio Localize" },
+      "minimumSize": { "width": 320, "height": 420 },
+      "preferredDockedSize": { "width": 360, "height": 640 }
+    }
+  ],
+  "requiredPermissions": {
+    "network": {
+      "domains": [
+        "https://api.studio.us.phrase.com",
+        "https://api.studio.eu.phrase.com",
+        "https://*.phrase.com",
+        "https://storage.googleapis.com",
+        "https://*.googleapis.com",
+        "https://*.amazonaws.com",
+        "https://*.cloudfront.net"
+      ]
+    },
+    "localFileSystem": "fullAccess",
+    "clipboard": "readAndWrite"
+  }
+}

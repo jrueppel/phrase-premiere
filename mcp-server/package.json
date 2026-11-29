@@ -1,0 +1,16 @@
+{
+  "name": "phrase-studio-mcp",
+  "version": "0.1.0",
+  "description": "MCP server exposing Phrase Studio transcribe/translate/dub/export as tools (shares its client with the Premiere UXP panel)",
+  "type": "module",
+  "bin": { "phrase-studio-mcp": "server.js" },
+  "scripts": {
+    "start": "node server.js",
+    "smoke": "node smoke-test.js"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "zod": "^3.23.0"
+  }
+}
