@@ -183,6 +183,12 @@
             <sp-button id="sendOnly" variant="secondary">Send only</sp-button>
             <sp-button id="fetchOnly" variant="secondary">Fetch results</sp-button>
           </div>
+          <span class="lbl">Bring back</span>
+          <sp-picker id="fetchLang">
+            <sp-menu slot="options" id="fetchLangMenu">
+              <sp-menu-item value="" selected>First target language</sp-menu-item>
+            </sp-menu>
+          </sp-picker>
           <div id="jobInfo">No job yet.</div>
         </div>
       </div>

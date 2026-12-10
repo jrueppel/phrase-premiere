@@ -79,6 +79,40 @@ async function getContext() {
   return { project, sequence };
 }
 
+function sequenceGuid(sequence) {
+  try {
+    return sequence.guid.toString();
+  } catch (_) {
+    return "";
+  }
+}
+
+/**
+ * Find the sequence a job was sent from (by guid, then by name) and make it the active one,
+ * so results land where the source came from even if another sequence is open now.
+ */
+async function findJobSequence(project, job) {
+  const active = await project.getActiveSequence();
+  let seqs = [];
+  try {
+    seqs = (await project.getSequences()) || [];
+  } catch (_) {}
+  let seq =
+    (job.sequenceGuid && seqs.find((s) => sequenceGuid(s) === job.sequenceGuid)) ||
+    (job.sequenceName && seqs.find((s) => s.name === job.sequenceName)) ||
+    null;
+  if (!seq) return { sequence: active, matched: false };
+  if (!active || sequenceGuid(active) !== sequenceGuid(seq)) {
+    try {
+      await project.openSequence(seq);
+    } catch (_) {}
+    try {
+      await project.setActiveSequence(seq);
+    } catch (_) {}
+  }
+  return { sequence: seq, matched: true };
+}
+
 /** Where results are written: <project folder>/Phrase Studio/<sequence name>/ */
 async function outputDir(project, sequence) {
   const base = project.path ? dirname(project.path) : (await uxp.storage.localFileSystem.getDataFolder()).nativePath;
@@ -162,8 +196,9 @@ async function findChild(folder, name) {
   return items.find((i) => i.name === name) || null;
 }
 
-async function getOrCreateBin(project, name) {
-  const root = await project.getRootItem();
+/** Find or create a bin by name, under `parent` (a FolderItem) or the project root. */
+async function getOrCreateBin(project, name, parent) {
+  const root = parent || (await project.getRootItem());
   let bin = await findChild(root, name);
   if (!bin) {
     runLocked(project, `Create bin ${name}`, () => [root.createBinAction(name, false)]);
@@ -190,6 +225,114 @@ async function importIntoBin(project, bin, filePaths) {
     results.push(found);
   }
   return results;
+}
+
+/**
+ * Like importIntoBin, but a file that's already in the bin (same name) is reused and re-read
+ * from disk instead of imported again, so re-fetching doesn't pile up duplicates.
+ */
+async function importOrReuse(project, bin, filePaths) {
+  const existing = await bin.getItems();
+  const byName = (fname) => existing.find((it) => it.name === fname || it.name === fname.replace(/\.[^.]+$/, ""));
+  const missing = filePaths.filter((p) => !byName(basename(p)));
+  const imported = missing.length ? await importIntoBin(project, bin, missing) : [];
+  const out = [];
+  for (const p of filePaths) {
+    const old = byName(basename(p));
+    if (old) {
+      try {
+        await ppro.ClipProjectItem.cast(old).refreshMedia();
+      } catch (_) {}
+      out.push({ item: old, reused: true });
+    } else {
+      out.push({ item: imported[missing.indexOf(p)] || null, reused: false });
+    }
+  }
+  return out;
+}
+
+/** Index of the audio track with this name, or -1. */
+async function findAudioTrack(sequence, name) {
+  const n = await sequence.getAudioTrackCount();
+  for (let i = 0; i < n; i++) {
+    const t = await sequence.getAudioTrack(i);
+    if (t && t.name === name) return i;
+  }
+  return -1;
+}
+
+/** Remove every clip on an audio track (no ripple). Returns how many were removed, or -1 on failure. */
+async function clearAudioTrack(project, sequence, index) {
+  const C = ppro.Constants;
+  const track = await sequence.getAudioTrack(index);
+  const items = (await track.getTrackItems(C.TrackItemType ? C.TrackItemType.CLIP : 1, false)) || [];
+  if (!items.length) return 0;
+  const editor = ppro.SequenceEditor.getEditor(sequence);
+  const audio = C.MediaType && C.MediaType.AUDIO !== undefined ? C.MediaType.AUDIO : 3;
+  let ok = false;
+  try {
+    ppro.TrackItemSelection.createEmptySelection((sel) => {
+      for (const it of items) sel.addItem(it, true);
+      ok = runLocked(project, "Phrase: clear track", () => [editor.createRemoveItemsAction(sel, false, audio, false)]);
+    });
+  } catch (_) {
+    ok = false;
+  }
+  return ok ? items.length : -1;
+}
+
+/**
+ * Put audio clips on the track called `trackName`, each at its own sequence time (seconds).
+ * If that track exists (an earlier fetch), its clips are replaced; otherwise a new track is
+ * created past the last one and named. Returns {trackIndex, placed, replaced}.
+ */
+async function placeClipsOnNamedTrack(project, sequence, clips, trackName) {
+  const sorted = clips.filter((c) => c.item).sort((a, b) => a.seconds - b.seconds);
+  if (!sorted.length) return { trackIndex: -1, placed: 0, replaced: false };
+  const editor = ppro.SequenceEditor.getEditor(sequence);
+  const videoIdx = await sequence.getVideoTrackCount();
+  const at = (s) => (s > 0 ? ppro.TickTime.createWithSeconds(s) : ppro.TickTime.TIME_ZERO);
+  const overwrite = (c, idx) =>
+    runLocked(project, `Phrase: add ${c.item.name}`, () => [
+      editor.createOverwriteItemAction(c.item, at(c.seconds), videoIdx, idx),
+    ]);
+
+  let idx = await findAudioTrack(sequence, trackName);
+  let replaced = false;
+  let rest = sorted;
+  let placed = 0;
+  if (idx >= 0 && (await clearAudioTrack(project, sequence, idx)) >= 0) {
+    replaced = true;
+  } else {
+    // New track: an insert past the last track creates it.
+    idx = await sequence.getAudioTrackCount();
+    const first = sorted[0];
+    if (runLocked(project, `Phrase: add ${first.item.name}`, () => [
+      editor.createInsertProjectItemAction(first.item, at(first.seconds), videoIdx, idx, true),
+    ])) placed++;
+    rest = sorted.slice(1);
+    await nameAudioTrack(project, sequence, idx, trackName);
+  }
+  for (const c of rest) if (overwrite(c, idx)) placed++;
+  return { trackIndex: idx, placed, replaced };
+}
+
+/** Index of a caption track that already holds a clip from a project item with this name, or -1. */
+async function findCaptionTrackWith(sequence, itemName) {
+  try {
+    const n = await sequence.getCaptionTrackCount();
+    const clipType = ppro.Constants.TrackItemType ? ppro.Constants.TrackItemType.CLIP : 1;
+    const stem = itemName.replace(/\.[^.]+$/, "");
+    for (let i = 0; i < n; i++) {
+      const t = await sequence.getCaptionTrack(i);
+      const items = (await t.getTrackItems(clipType, false)) || [];
+      for (const it of items) {
+        const pi = await it.getProjectItem();
+        if (pi && (pi.name === itemName || pi.name === stem)) return i;
+      }
+    }
+  } catch (_) {}
+  return -1;
 }
 
 /** Place an audio item on a brand-new audio track at `seconds` (sequence time). */
@@ -230,19 +373,44 @@ async function placeClipsOnNewTrack(project, sequence, clips) {
   return { trackIndex: audioIdx, placed };
 }
 
-/** Try to place an imported caption file on the timeline; returns false if the API refuses. */
-async function placeCaptions(project, sequence, item, seconds) {
+async function captionTrackCount(sequence) {
   try {
-    const editor = ppro.SequenceEditor.getEditor(sequence);
-    const videoIdx = await sequence.getVideoTrackCount();
-    const audioIdx = await sequence.getAudioTrackCount();
-    const t = seconds ? ppro.TickTime.createWithSeconds(seconds) : ppro.TickTime.TIME_ZERO;
-    return runLocked(project, `Phrase: add captions ${item.name}`, () => [
-      editor.createOverwriteItemAction(item, t, videoIdx, audioIdx),
-    ]);
-  } catch (e) {
-    return false;
+    return await sequence.getCaptionTrackCount();
+  } catch (_) {
+    return -1;
   }
+}
+
+/**
+ * Try to put an imported caption file on a new caption track. There's no "create caption track"
+ * call in the UXP API, so we make an edit with the caption item and then check that a caption
+ * track actually appeared (Premiere can report success for an edit that does nothing).
+ * Returns {ok, method, before, after, tried}.
+ */
+async function placeCaptions(project, sequence, item, seconds) {
+  const editor = ppro.SequenceEditor.getEditor(sequence);
+  const t = seconds ? ppro.TickTime.createWithSeconds(seconds) : ppro.TickTime.TIME_ZERO;
+  const before = await captionTrackCount(sequence);
+  const tried = [];
+  // Premiere 27.1 Beta accepts this edit but creates no caption track (an insert edit behaves the
+  // same and could shift clips, so it isn't tried). Kept, with the check, in case a later build allows it.
+  const attempts = [["overwrite", (v, a) => editor.createOverwriteItemAction(item, t, v, a)]];
+  for (const [method, make] of attempts) {
+    let accepted = false;
+    try {
+      const videoIdx = await sequence.getVideoTrackCount();
+      const audioIdx = await sequence.getAudioTrackCount();
+      accepted = runLocked(project, `Phrase: add captions ${item.name}`, () => [make(videoIdx, audioIdx)]);
+    } catch (e) {
+      tried.push(`${method}: ${e.message || e}`);
+      continue;
+    }
+    await sleep(300);
+    const after = await captionTrackCount(sequence);
+    tried.push(`${method}: ${accepted ? "accepted" : "refused"}, caption tracks ${before}→${after}`);
+    if (after > before) return { ok: true, method, before, after, tried };
+  }
+  return { ok: false, before, after: await captionTrackCount(sequence), tried };
 }
 
 /** Rename the audio track we just created, e.g. "DE-DE dub". */
@@ -258,6 +426,11 @@ async function nameAudioTrack(project, sequence, index, name) {
 module.exports = {
   DEFAULT_PRESET_MAC,
   getContext,
+  sequenceGuid,
+  findJobSequence,
+  importOrReuse,
+  placeClipsOnNamedTrack,
+  findCaptionTrackWith,
   outputDir,
   renderSequence,
   selectedClipSource,

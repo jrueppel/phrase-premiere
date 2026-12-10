@@ -39,7 +39,7 @@ function pickerItems(id) {
 }
 
 const pickerCache = {};
-["region", "sourceMode", "subFormat", "audioType", "phraseProject", "npTemplate", "npModel", "npTts"].forEach((id) =>
+["region", "sourceMode", "subFormat", "audioType", "fetchLang", "phraseProject", "npTemplate", "npModel", "npTts"].forEach((id) =>
   $(id).addEventListener("change", (e) => {
     const items = pickerItems(id);
     const idx = e.target.selectedIndex;
@@ -112,9 +112,31 @@ function loadJob() {
 
 function showJob(job) {
   $("jobInfo").textContent = job
-    ? `Job: project ${job.projectId.slice(0, 8)}… · recording ${job.recordingId.slice(0, 8)}… · ` +
+    ? `Job: "${job.sequenceName}" · project ${job.projectId.slice(0, 8)}… · recording ${job.recordingId.slice(0, 8)}… · ` +
       `${job.targets.join(", ")} · offset ${job.offsetSeconds.toFixed(2)}s`
     : "No job yet.";
+  // "Bring back" picker: first language (default), any single language, or all of them.
+  const menu = $("fetchLangMenu");
+  while (menu.firstChild) menu.removeChild(menu.firstChild);
+  const add = (value, label) => {
+    const item = document.createElement("sp-menu-item");
+    item.setAttribute("value", value);
+    item.textContent = label;
+    menu.appendChild(item);
+  };
+  const targets = job ? job.targets : [];
+  targets.forEach((c, i) => add(c, `${c.toUpperCase()} — ${L.languageName(c) || c}${i === 0 ? " (first)" : ""}`));
+  if (targets.length > 1) add("__all__", `All ${targets.length} languages`);
+  if (!targets.length) add("", "First target language");
+  delete pickerCache.fetchLang;
+  setPicker("fetchLang", targets[0] || "");
+}
+
+/** Languages Fetch should bring back, from the "Bring back" picker (defaults to the first target). */
+function fetchLanguages(job) {
+  const v = getPicker("fetchLang");
+  if (v === "__all__") return job.targets;
+  return [job.targets.includes(v) ? v : job.targets[0]];
 }
 
 // ---------------- settings ----------------
@@ -540,6 +562,7 @@ async function loadSettings() {
   $("targets").value = store.get("phrase.targets") || "de-de";
   initLanguageFields();
   if (store.get("phrase.audioType")) setPicker("audioType", store.get("phrase.audioType"));
+  if (store.get("phrase.subFormat")) setPicker("subFormat", store.get("phrase.subFormat"));
   settingsHint(!!token);
   if (!token) setCollapsed(document.querySelector('.section[data-key="settings"]'), false);
   showJob(loadJob());
@@ -716,6 +739,7 @@ async function send() {
     dub: opts.dub,
     offsetSeconds,
     sequenceName: sequence.name,
+    sequenceGuid: P.sequenceGuid(sequence),
     createdAt: new Date().toISOString(),
   };
   saveJob(job);
@@ -744,10 +768,65 @@ async function send() {
   return job;
 }
 
+/** Seconds as m:ss.cc for log lines. */
+function tc(sec) {
+  const m = Math.floor(sec / 60);
+  return `${m}:${(sec - m * 60).toFixed(2).padStart(5, "0")}`;
+}
+
 /**
- * "Voice + M&E": rebuild the dub as editable tracks instead of one mixed file.
- *   - "<LANG> voice": every dubbed line as its own clip, placed at its start time
- *   - "M&E (background)": Phrase's separated music & effects, once per run (same for every language)
+ * Subtitles: save the chosen format, then put it on a caption track at the source offset.
+ * If Premiere won't take WebVTT, the same subtitles are fetched as SRT and placed instead
+ * (the .vtt file stays on disk). A caption track that already holds this file is left alone.
+ */
+async function importSubtitles({ phrase, job, lang, tag, project, sequence, outDir, bin, format }) {
+  const base = `${P.safeName(job.sequenceName)}_${lang}`;
+  const save = async (fmt) => {
+    const path = `${outDir}/${base}.${fmt}`;
+    await P.writeFile(path, await phrase.getSubtitles(job.projectId, job.recordingId, lang, fmt));
+    return path;
+  };
+  const tryPlace = async (path) => {
+    const name = P.basename(path);
+    let item;
+    try {
+      [{ item }] = await P.importOrReuse(project, bin, [path]);
+    } catch (e) {
+      return { ok: false, why: e.message };
+    }
+    if (!item) return { ok: false, why: "not found in bin after import" };
+    const existing = await P.findCaptionTrackWith(sequence, name);
+    if (existing >= 0) return { ok: true, existing, name };
+    const r = await P.placeCaptions(project, sequence, item, job.offsetSeconds);
+    log(`${tag}: caption edit attempts — ${r.tried.join("; ")}`, "api");
+    return r.ok
+      ? { ok: true, name, track: r.after }
+      : { ok: false, why: "Premiere didn't create a caption track from it" };
+  };
+
+  let last = await save(format);
+  let r = await tryPlace(last);
+  if (!r.ok && format !== "srt") {
+    log(`${tag}: Premiere didn't take the ${format.toUpperCase()} file (${r.why}); trying the SRT version too.`);
+    last = await save("srt");
+    r = await tryPlace(last);
+  }
+  if (r.ok && r.existing != null) {
+    log(`${tag}: subtitles already on caption track ${r.existing + 1} (${r.name}); file refreshed from Phrase. ` +
+        "Delete that caption track first if you want it rebuilt.");
+  } else if (r.ok) {
+    log(`${tag}: subtitles placed on new caption track ${r.track} at ${tc(job.offsetSeconds)} (${r.name}).`);
+  } else {
+    log(`${tag}: subtitles NOT placed (${r.why}). Drag ${P.basename(last)} from the ` +
+        `Phrase Studio → ${P.safeName(job.sequenceName)} bin onto the timeline at ${tc(job.offsetSeconds)}.`, "err");
+  }
+}
+
+/**
+ * "Voice + M&E": the dub as editable tracks instead of one mixed file.
+ *   - "<LANG> voice": every dubbed line as its own clip at offset + its start time
+ *   - "M&E (background)": Phrase's separated music & effects at the source offset (once per fetch)
+ * Re-fetching replaces the clips on those tracks instead of adding new tracks.
  */
 async function importVoiceAndBackground({ phrase, job, lang, tag, project, sequence, outDir, bin, state }) {
   log(`${tag}: reading dubbed lines and background audio…`);
@@ -755,28 +834,24 @@ async function importVoiceAndBackground({ phrase, job, lang, tag, project, seque
   if (vb.missing) log(`${tag}: ${vb.missing} line(s) have no audio yet — re-run Fetch later to get them.`);
   const base = P.safeName(job.sequenceName);
 
-  // Background (music & effects): one track, starts where the source media starts.
   if (!state.backgroundPlaced && vb.background) {
     const dl = await phrase.download(vb.background);
     const bgPath = `${outDir}/${base}_M&E_background.${dl.ext === "bin" ? "wav" : dl.ext}`;
     await P.writeFile(bgPath, dl.data);
-    const [bgItem] = await P.importIntoBin(project, bin, [bgPath]);
-    if (bgItem) {
-      const r = await P.placeAudioOnNewTrack(project, sequence, bgItem, job.offsetSeconds);
-      if (r.ok) {
-        await P.nameAudioTrack(project, sequence, r.trackIndex, "M&E (background)");
-        log(`M&E background placed on new audio track A${r.trackIndex + 1}` +
-            (vb.bgVolume != null && vb.bgVolume !== 1 ? ` (Phrase mix used background volume ${vb.bgVolume}×)` : "") + ".");
-      } else {
-        log(`M&E background imported; placing it failed — drag it in at ${job.offsetSeconds.toFixed(2)}s.`);
-      }
+    const [{ item }] = await P.importOrReuse(project, bin, [bgPath]);
+    const r = await P.placeClipsOnNamedTrack(project, sequence, [{ item, seconds: job.offsetSeconds }], "M&E (background)");
+    if (r.placed) {
+      log(`M&E background ${r.replaced ? "replaced on" : "placed on new"} track A${r.trackIndex + 1} "M&E (background)" ` +
+          `at ${tc(job.offsetSeconds)}` +
+          (vb.bgVolume != null && vb.bgVolume !== 1 ? ` (Phrase's mix used background volume ${vb.bgVolume}×)` : "") + ".");
+    } else {
+      log(`M&E background imported; placing it failed — drag it in at ${tc(job.offsetSeconds)}.`);
     }
     state.backgroundPlaced = true;
   } else if (!vb.background) {
     log(`${tag}: Phrase returned no background audio for this recording.`);
   }
 
-  // Voice lines: download each, import together, place each at offset + segment start.
   if (!vb.segments.length) {
     log(`${tag}: no dubbed lines found.`);
     return;
@@ -792,11 +867,33 @@ async function importVoiceAndBackground({ phrase, job, lang, tag, project, seque
     files.push({ path: `${dir}/${name}`, seconds: job.offsetSeconds + s.start });
   }
   log(`${tag}: downloaded ${files.length} voice line(s); importing…`);
-  const voiceBin = await P.getOrCreateBin(project, `Phrase Studio ${tag} voice`);
-  const items = await P.importIntoBin(project, voiceBin, files.map((f) => f.path));
-  const placed = await P.placeClipsOnNewTrack(project, sequence, files.map((f, i) => ({ item: items[i], seconds: f.seconds })));
-  if (placed.trackIndex >= 0) await P.nameAudioTrack(project, sequence, placed.trackIndex, `${tag} voice`);
-  log(`${tag}: ${placed.placed}/${files.length} voice line(s) placed on new audio track A${placed.trackIndex + 1}.`);
+  const voiceBin = await P.getOrCreateBin(project, `${tag} voice`, bin);
+  const items = await P.importOrReuse(project, voiceBin, files.map((f) => f.path));
+  const r = await P.placeClipsOnNamedTrack(
+    project, sequence, files.map((f, i) => ({ item: items[i].item, seconds: f.seconds })), `${tag} voice`
+  );
+  log(`${tag}: ${r.placed}/${files.length} voice line(s) ${r.replaced ? "replaced on" : "placed on new"} track ` +
+      `A${r.trackIndex + 1} "${tag} voice" (first at ${tc(files[0].seconds)}).`);
+}
+
+/** Mixed / per-speaker export: one file per language on track "<LANG> dub". */
+async function importMixedDub({ phrase, job, lang, tag, project, sequence, outDir, bin, audioType }) {
+  log(`${tag}: exporting dubbed audio (${audioType})…`);
+  const exp = await phrase.exportAndWait(job.projectId, job.recordingId, { type: audioType, dubbingLanguage: lang }, {
+    onProgress: (e) => e.progress != null && log(`${tag}: export ${e.progress}%`),
+  });
+  const dl = await phrase.download(exp.downloadUrl);
+  const audioPath = `${outDir}/${P.safeName(job.sequenceName)}_${lang}_${audioType}.${dl.ext}`;
+  await P.writeFile(audioPath, dl.data);
+  if (dl.ext === "zip") {
+    log(`${tag}: Phrase returned a zip (${P.basename(audioPath)}). Unzip it and import the files; place them at ${tc(job.offsetSeconds)}.`);
+    return;
+  }
+  const [{ item }] = await P.importOrReuse(project, bin, [audioPath]);
+  const r = await P.placeClipsOnNamedTrack(project, sequence, [{ item, seconds: job.offsetSeconds }], `${tag} dub`);
+  log(r.placed
+    ? `${tag}: dubbed audio ${r.replaced ? "replaced on" : "placed on new"} track A${r.trackIndex + 1} "${tag} dub".`
+    : `${tag}: audio imported; placing it failed — drag it in at ${tc(job.offsetSeconds)}.`);
 }
 
 async function fetchResults(job) {
@@ -804,59 +901,37 @@ async function fetchResults(job) {
   if (!job) throw new Error("No Phrase job yet — run Send first");
   const opts = readOptions();
   const phrase = await client();
-  const { project, sequence } = await P.getContext();
+  const project = await P.getContext().then((c) => c.project);
+
+  // Results go back into the sequence that was sent, not whatever happens to be open.
+  const { sequence, matched } = await P.findJobSequence(project, job);
+  if (!sequence) throw new Error(`Can't find sequence "${job.sequenceName}" in this project`);
+  log(matched
+    ? `Bringing results back into sequence "${sequence.name}".`
+    : `Couldn't find the sent sequence "${job.sequenceName}"; using the active sequence "${sequence.name}".`);
+
   const outDir = await P.outputDir(project, sequence);
-  const bin = await P.getOrCreateBin(project, "Phrase Studio");
+  const root = await P.getOrCreateBin(project, "Phrase Studio");
+  const bin = await P.getOrCreateBin(project, P.safeName(job.sequenceName), root);
+  const langs = fetchLanguages(job);
+  log(`Fetching ${langs.join(", ")}` + (langs.length < job.targets.length ? ` (of ${job.targets.join(", ")})` : "") + "…");
 
   const meState = { backgroundPlaced: false };
-  for (const lang of job.targets) {
+  for (const lang of langs) {
     const tag = lang.toUpperCase();
-
-    if (opts.importSubs) {
-      const content = await phrase.getSubtitles(job.projectId, job.recordingId, lang, opts.subFormat);
-      const subPath = `${outDir}/${P.safeName(job.sequenceName)}_${lang}.${opts.subFormat}`;
-      await P.writeFile(subPath, content);
-      const [item] = await P.importIntoBin(project, bin, [subPath]);
-      if (item && (await P.placeCaptions(project, sequence, item, job.offsetSeconds))) {
-        log(`${tag}: subtitles placed on a new caption track.`);
-      } else {
-        log(`${tag}: subtitles imported to the "Phrase Studio" bin — drag onto the timeline at ` +
-            `${job.offsetSeconds.toFixed(2)}s to create the caption track. (${P.basename(subPath)})`);
-      }
-    }
-
-    if (opts.importAudio && job.dub && opts.audioType === "voice_me") {
-      await importVoiceAndBackground({ phrase, job, lang, tag, project, sequence, outDir, bin, state: meState });
+    const ctx = { phrase, job, lang, tag, project, sequence, outDir, bin };
+    if (opts.importSubs) await importSubtitles({ ...ctx, format: opts.subFormat });
+    else log(`${tag}: subtitles skipped ("Import subtitles" is unticked in section 2).`);
+    if (!opts.importAudio) {
+      log(`${tag}: audio skipped ("Import dubbed audio" is unticked in section 2).`);
       continue;
     }
-
-    if (opts.importAudio && job.dub) {
-      log(`${tag}: exporting dubbed audio (${opts.audioType})…`);
-      const body = { type: opts.audioType, dubbingLanguage: lang };
-      const exp = await phrase.exportAndWait(job.projectId, job.recordingId, body, {
-        onProgress: (e) => e.progress != null && log(`${tag}: export ${e.progress}%`),
-      });
-      const dl = await phrase.download(exp.downloadUrl);
-      const audioPath = `${outDir}/${P.safeName(job.sequenceName)}_${lang}_${opts.audioType}.${dl.ext}`;
-      await P.writeFile(audioPath, dl.data);
-      if (dl.ext === "zip") {
-        log(`${tag}: Phrase returned a zip (${P.basename(audioPath)}). Unzip it and import the files; ` +
-            `place them at ${job.offsetSeconds.toFixed(2)}s.`);
-        continue;
-      }
-      const [item] = await P.importIntoBin(project, bin, [audioPath]);
-      if (!item) {
-        log(`${tag}: imported audio but couldn't find it in the bin.`);
-        continue;
-      }
-      const placed = await P.placeAudioOnNewTrack(project, sequence, item, job.offsetSeconds);
-      if (placed.ok) {
-        await P.nameAudioTrack(project, sequence, placed.trackIndex, `${tag} dub`);
-        log(`${tag}: dubbed audio placed on new audio track A${placed.trackIndex + 1}.`);
-      } else {
-        log(`${tag}: audio imported; placing it on the timeline failed — drag it in at ${job.offsetSeconds.toFixed(2)}s.`);
-      }
+    if (!job.dub) {
+      log(`${tag}: this job wasn't dubbed, so there's no audio to bring back.`);
+      continue;
     }
+    if (opts.audioType === "voice_me") await importVoiceAndBackground({ ...ctx, state: meState });
+    else await importMixedDub({ ...ctx, audioType: opts.audioType });
   }
   log(`Done. Files saved in ${outDir}`);
 }
@@ -884,6 +959,7 @@ function guard(fn) {
 $("saveSettings").addEventListener("click", guard(saveSettings));
 $("testConn").addEventListener("click", guard(testConnection));
 $("audioType").addEventListener("change", () => store.set("phrase.audioType", getPicker("audioType")));
+$("subFormat").addEventListener("change", () => store.set("phrase.subFormat", getPicker("subFormat")));
 $("refreshProjects").addEventListener("click", guard(refreshProjects));
 $("phraseProject").addEventListener("change", () => {
   const v = getPicker("phraseProject");

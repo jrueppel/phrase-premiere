@@ -2,14 +2,14 @@
 
 A Premiere Pro panel that sends a sequence (for example en-US) to **Phrase Studio**, which transcribes, translates and AI-dubs it. The results come back into the same Premiere project, lined up with the source:
 
-- **Subtitles**: one caption track per language (SRT or WebVTT).
+- **Subtitles**: an SRT or WebVTT file per language, imported into the project. Premiere 27.1 doesn't let plugins create caption tracks, so you drag the file onto the timeline yourself (see [Known gaps](#known-gaps)).
 - **Dubbed audio**, in one of these forms:
   - **Voice + M&E**: one track with the dubbed lines, each at its own start time, plus one track with Phrase's separated music and effects (M&E).
   - **Mixed**: a single file with voice and background together.
 
 An **MCP server** offers the same Phrase workflow as tools, so Claude or another agent can run it.
 
-> **Status:** working prototype, tested on Premiere Pro (Beta) 27.1 on macOS against the Phrase EU datacenter. See [Known gaps](#known-gaps).
+> **Status:** working prototype, tested on Premiere Pro (Beta) 27.1 on macOS against the Phrase EU datacenter. The full round trip (render, upload, transcribe, translate, dub, and Voice + M&E audio placed back in sync) has been run there. See [Known gaps](#known-gaps).
 
 ---
 
@@ -51,7 +51,7 @@ cd phrase-premiere
 ./scripts/sync-shared.sh
 ```
 
-`sync-shared.sh` copies the shared client and language table into the plugin folder. Premiere plugins can only load files inside their own folder.
+`sync-shared.sh` copies the shared client and language table into the plugin folder. Premiere plugins can only load files inside their own folder. The copies in `uxp-plugin/lib/` are committed, so this step only matters after you change something in `shared/`.
 
 ### Load the panel in Premiere
 
@@ -70,7 +70,7 @@ If the panel disappears (for example after opening another project), use *Window
 
 1. Open **Settings**, paste your Phrase API token and click **Test API connection**.
    - The test tries the EU and US datacenters with both ways of sending the token. It switches **Region** to the one that works and saves the token.
-   - The token is kept in Premiere's secure storage and in the plugin's data folder (`~/Library/Application Support/Adobe/UXP/PluginsStorage/PPROBETA/27/Developer/com.phrase.premiere.studio-localize/PluginData/settings.json`). You won't need to paste it again.
+   - The token is kept in Premiere's secure storage and also, as plain text, in the plugin's data folder (`~/Library/Application Support/Adobe/UXP/PluginsStorage/PPROBETA/27/Developer/com.phrase.premiere.studio-localize/PluginData/settings.json`), because secure storage doesn't reliably survive developer reloads. You won't need to paste it again. Anyone who can read your Mac user folder can read that file.
 2. Leave **Export preset** as is, unless you need another render format.
 3. (Recommended) In Phrase Studio, create a small **template project** with your preferred translation model and voice engine. The panel's **＋ New** button copies it.
 
@@ -87,13 +87,14 @@ If the panel disappears (for example after opening another project), use *Window
 - **Phrase Studio project:** the video is added to this project as a new **recording**.
   - **Refresh** reloads your projects. **Filter** narrows the list by name.
   - **＋ New** opens a form that creates a project by copying a template project. Fill in the name, template, translation model, voice engine and visibility. By default the template's own recordings are removed from the copy.
+  - The picker's last entry, **New project per upload**, uses Phrase's upload service, which currently refuses API uploads. Use an existing project or **＋ New** instead.
 
 ### 2 · Targets
 
 - **Target languages:** type names or codes, separated by commas: `French, German, LatAm Spanish, Brazilian, fr-ca`.
 - Each entry shows as a chip with the code it maps to. Click a chip to choose a regional variant.
   - **Red** means Phrase doesn't support that language.
-  - **Amber "subtitles only"** means the project's voice engine can't dub it.
+  - **Amber "subtitles only"** means the project's voice engine can't dub it. While **Dub** is ticked, the panel won't send until you change that language, switch the project's voice engine, or untick **Dub**.
 - Each project remembers its own list of target languages.
 - **Dub (AI voice):** request AI dubbing as well as translation.
 - **Import subtitles** / **Import dubbed audio:** choose what comes back into Premiere.
@@ -101,10 +102,10 @@ If the panel disappears (for example after opening another project), use *Window
 
   | Option | What you get |
   |---|---|
-  | **Voice + M&E** (default) | Track **"DE-DE voice"**: one clip per dubbed line at its exact start time. Track **"M&E (background)"**: Phrase's separated music & effects (added once per run). Mix them yourself. |
+  | **Voice + M&E** (default) | Track **"DE-DE voice"**: one clip per dubbed line at its exact start time. Track **"M&E (background)"**: Phrase's separated music & effects (once per fetch, even with several languages). Mix them yourself. |
   | Mixed | One file with voice and background together, on track "DE-DE dub". |
   | Voice lines only (zip) | Phrase's per-line zip, saved to disk only. |
-  | One file per speaker | Phrase's per-speaker export. |
+  | One file per speaker | Phrase's per-speaker export. Placed on track "DE-DE dub" if Phrase returns a single audio file; saved to disk only if it returns a zip. |
 
 ### 3 · Run
 
@@ -117,19 +118,27 @@ If the panel disappears (for example after opening another project), use *Window
   6. Dub.
   7. Import the results.
 
-  A 30-second clip takes a few minutes, mostly waiting on Phrase.
+  The log numbers steps 1–6 (API check, render, upload, transcription, translation, dubbing), and then the import runs. Dubbing is skipped if **Dub** is unticked. A 30-second clip takes a few minutes, mostly waiting on Phrase.
 - **Send only** stops after the Phrase processing.
-- **Fetch results** downloads and imports the results of the **last job** without re-running Phrase. Untick **Import subtitles** if you already have the caption tracks.
+- **Fetch results** downloads and imports the results of the **last job** without re-running Phrase.
+- **Bring back** chooses which language Fetch imports: the **first target language** (default), any one of the others, or **all** of them.
+- Results always go into the **sequence that was sent**, even if another sequence is open. The panel finds it (by its ID, or by name for jobs sent before this was added) and opens it. If it can't find it, the log says so and the active sequence is used.
+- If **Import subtitles** or **Import dubbed audio** is unticked, the log says that part was skipped.
+- Fetching again is safe:
+  - Tracks named `M&E (background)`, `DE-DE voice` and `DE-DE dub` are reused: their clips are replaced instead of a new track being added.
+  - Files already in the bin are refreshed rather than imported twice.
+  - A caption track that already holds the subtitle file is left alone, but the file on disk is refreshed.
 
 ### Where things go
 
-- **Files on disk:** `<Premiere project folder>/Phrase Studio/<sequence name>/`. That includes the rendered source, the SRT/VTT files, the background WAV, and a `<sequence>_<lang>_voice/` folder of voice-line clips.
-- **Premiere bins:** **Phrase Studio** (subtitles, M&E, mixed dubs) and **Phrase Studio <LANG> voice** (voice lines).
-- **Timeline:** new tracks named `M&E (background)`, `DE-DE voice` and `DE-DE dub`, plus a new caption track per language.
+- **Files on disk:** `<Premiere project folder>/Phrase Studio/<sequence name>/`. If the Premiere project has never been saved, the plugin's data folder is used instead. That includes the rendered source, the SRT/VTT files, the background WAV, and a `<sequence>_<lang>_voice/` folder of voice-line clips.
+- **Premiere bins:** **Phrase Studio → <sequence>** (subtitles, M&E, mixed dubs) and **Phrase Studio → <sequence> → <LANG> voice** (voice lines).
+- **Timeline:** audio tracks named `M&E (background)`, `DE-DE voice` and `DE-DE dub`. Subtitles are a manual step for now: drag the SRT from the bin onto the timeline (see [Known gaps](#known-gaps)). Everything is placed at the source offset: 00:00 for a rendered sequence, or under the clip in *Selected clip's media* mode.
+- **Subtitle format:** the chosen format (SRT or WebVTT) is saved to disk and imported. With WebVTT chosen, the panel also fetches and imports the SRT version, because Premiere may not accept .vtt; the log then names the SRT to drag in.
 
 ### Log
 
-- Every API call and its response appears in the **Log** section. Tokens are never shown.
+- With **Log every API call & response** ticked (Settings, on by default), each call and a short summary of its response appear in the **Log** section. Status polling is only logged when the answer changes, and signed download/upload links are shortened. Tokens are never shown.
 - To share the log, use **copy**. If the clipboard is blocked, a text box opens with the log selected. The log is also saved to `phrase-log.txt` in the plugin data folder (the same folder as `settings.json`).
 
 ---
@@ -142,7 +151,7 @@ npm install
 npm run smoke        # offline test against a mocked Phrase API
 ```
 
-Add it to Claude Code or Claude Desktop:
+Add it to Claude Code or Claude Desktop. `PHRASE_REGION` defaults to `us` if you leave it out:
 
 ```json
 {
@@ -168,7 +177,7 @@ Tools:
 | `phrase_localize_file` | End to end: upload, transcribe, translate and dub. |
 | `phrase_get_status`, `phrase_translate`, `phrase_dub` | Individual steps. Languages can be names or codes. |
 | `phrase_list_voices`, `phrase_assign_voices` | Choose a TTS voice per speaker. |
-| `phrase_download_results` | Subtitles and audio to a folder. `audio: "voice_me"` gives the M&E background plus voice lines with start times. |
+| `phrase_download_results` | Subtitles and audio to a folder (audio defaults to the mixed `dubbed_audio` export). `audio: "voice_me"` gives the M&E background plus voice lines with start times. |
 
 ---
 
@@ -196,9 +205,9 @@ Tools:
 
 | Area | Status |
 |---|---|
-| Downloading and adding files to the project | Works, but needs a cleanup pass. Re-running **Fetch** adds new tracks instead of updating existing ones, and file and bin naming could be tidier. |
-| Voice + M&E placement | Line 1 creates the track, and the other lines are overwrite edits on it. Not yet confirmed in Premiere. |
-| Caption track from SRT | No explicit API for this. Importing the SRT and making an overwrite edit **worked in 27.1**. If it's refused, the SRT stays in the bin to drag in. |
+| Re-fetch | Works in 27.1: the `M&E (background)` and `<LANG> voice` tracks are reused and their clips replaced. Voice-line files whose timing changed in Phrase get new names, so the old ones stay in the bin. |
+| WebVTT captions | Not yet confirmed that Premiere 27.1 imports .vtt. The panel imports the SRT version as well. |
+| Caption track from SRT | **Manual step.** Premiere 27.1's plugin API can't create caption tracks: it accepts the edit but no track appears (checked by counting caption tracks before and after). The SRT is imported into the bin, and the log says where to drag it, at the source offset. The panel still makes one overwrite edit and checks, so a later Premiere build that allows it will work automatically. A possible workaround is ExtendScript's `createCaptionTrack`, which would need a separate CEP panel. |
 | Creating projects directly | Phrase's upload service rejects API uploads (sign-in redirect). Raise it with Phrase support. Meanwhile use **＋ New** (template copy). |
 | Template copy | Not yet run on a real account. Check whether copying uses credits. |
 | Upload size | The whole file is read into memory before upload. Fine for clips; multi-GB masters need a streamed upload. |
